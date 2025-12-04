@@ -1,0 +1,227 @@
+// Server.cpp : 商业级 P2P 信令服务器 (Boost.Asio 修复版)
+// 修复了 E0135 错误: to_ulong() -> to_uint()
+
+#define _CRT_SECURE_NO_WARNINGS
+#define _WINSOCK_DEPRECATED_NO_WARNINGS
+
+// 链接 Windows 网络库
+#pragma comment(lib, "ws2_32.lib")
+#pragma comment(lib, "mswsock.lib")
+
+#include <boost/asio.hpp>
+#include <iostream>
+#include <map>
+#include <string>
+#include <ctime>
+#include <vector>
+#include <memory>
+
+using boost::asio::ip::tcp;
+using boost::asio::ip::udp;
+
+// ==========================================
+// ★ 1. 协议定义 ★
+// ==========================================
+#define SERVER_PORT     9527
+
+#pragma pack(push, 1)
+
+enum PacketType {
+    PKT_LOGIN_RESP = 1001,
+    PKT_CONN_REQ,
+    PKT_P2P_INFO,
+    PKT_UDP_REGISTER,
+    PKT_PUNCH,
+    PKT_VIDEO_STREAM,
+    PKT_INPUT_EVENT
+};
+
+struct PacketHeader {
+    uint16_t type;
+    int fromId;
+    int toId;
+};
+
+struct P2PAddressInfo {
+    uint32_t ip;
+    uint16_t port;
+};
+
+#pragma pack(pop)
+
+// ==========================================
+// ★ 2. 全局状态 ★
+// ==========================================
+
+struct ClientSession {
+    std::shared_ptr<tcp::socket> socket;
+    int id;
+    udp::endpoint udp_ep;
+    bool has_udp;
+};
+
+std::map<int, std::shared_ptr<ClientSession>> g_Clients;
+
+void Log(const std::string& msg) {
+    time_t now = time(0);
+    char buf[64];
+    ctime_s(buf, 64, &now);
+    buf[strlen(buf) - 1] = 0;
+    std::cout << "[" << buf << "] " << msg << std::endl;
+}
+
+int GenerateId() {
+    int id;
+    do {
+        id = 100000 + rand() % 900000;
+    } while (g_Clients.count(id));
+    return id;
+}
+
+// ==========================================
+// ★ 3. 服务器核心 ★
+// ==========================================
+class Server {
+    boost::asio::io_context io_context;
+    tcp::acceptor acceptor;
+    udp::socket udp_socket;
+    char udp_buf[1024];
+    udp::endpoint remote_udp_ep;
+
+public:
+    Server()
+        : acceptor(io_context, tcp::endpoint(tcp::v4(), SERVER_PORT)),
+        udp_socket(io_context, udp::endpoint(udp::v4(), SERVER_PORT))
+    {
+        DoAccept();
+        DoReceiveUdp();
+    }
+
+    void Run() {
+        Log("========================================");
+        Log("   商业级 P2P 协助服务器已启动");
+        Log("   监听端口: " + std::to_string(SERVER_PORT));
+        Log("========================================");
+        io_context.run();
+    }
+
+private:
+    void DoAccept() {
+        auto socket = std::make_shared<tcp::socket>(io_context);
+        acceptor.async_accept(*socket, [this, socket](boost::system::error_code ec) {
+            if (!ec) {
+                int id = GenerateId();
+                auto session = std::make_shared<ClientSession>();
+                session->socket = socket;
+                session->id = id;
+                session->has_udp = false;
+                g_Clients[id] = session;
+
+                Log("客户端 TCP 登录 | ID: " + std::to_string(id) +
+                    " | IP: " + socket->remote_endpoint().address().to_string());
+
+                auto resp = std::make_shared<PacketHeader>();
+                resp->type = PKT_LOGIN_RESP;
+                resp->fromId = 0;
+                resp->toId = id;
+
+                boost::asio::async_write(*socket, boost::asio::buffer(resp.get(), sizeof(PacketHeader)),
+                    [resp](boost::system::error_code, size_t) {});
+
+                DoReadTcp(session);
+            }
+            DoAccept();
+            });
+    }
+
+    void DoReadTcp(std::shared_ptr<ClientSession> session) {
+        auto buf = std::make_shared<std::vector<char>>(1024);
+
+        session->socket->async_read_some(boost::asio::buffer(*buf),
+            [this, session, buf](boost::system::error_code ec, size_t len) {
+                if (!ec) {
+                    if (len >= sizeof(PacketHeader)) {
+                        PacketHeader* h = (PacketHeader*)buf->data();
+                        if (h->type == PKT_CONN_REQ) {
+                            HandleConnectReq(session->id, h->toId);
+                        }
+                    }
+                    DoReadTcp(session);
+                }
+                else {
+                    Log("客户端断开 | ID: " + std::to_string(session->id));
+                    g_Clients.erase(session->id);
+                }
+            });
+    }
+
+    void HandleConnectReq(int srcId, int dstId) {
+        Log("收到连接请求: " + std::to_string(srcId) + " -> " + std::to_string(dstId));
+
+        if (g_Clients.count(dstId)) {
+            auto src = g_Clients[srcId];
+            auto dst = g_Clients[dstId];
+
+            if (src->has_udp && dst->has_udp) {
+                char payload[128];
+                PacketHeader* ph = (PacketHeader*)payload;
+                P2PAddressInfo* info = (P2PAddressInfo*)(payload + sizeof(PacketHeader));
+
+                // ★ 修复点：使用 to_uint() 替代 to_ulong() ★
+
+                // 1. 发给控制端 (告诉它被控端的地址)
+                ph->type = PKT_P2P_INFO; ph->toId = srcId;
+                info->ip = htonl(dst->udp_ep.address().to_v4().to_uint()); // <--- 这里改了
+                info->port = htons(dst->udp_ep.port());
+                boost::asio::write(*src->socket, boost::asio::buffer(payload, sizeof(PacketHeader) + sizeof(P2PAddressInfo)));
+
+                // 2. 发给被控端 (告诉它控制端的地址)
+                ph->type = PKT_P2P_INFO; ph->toId = dstId;
+                info->ip = htonl(src->udp_ep.address().to_v4().to_uint()); // <--- 这里改了
+                info->port = htons(src->udp_ep.port());
+                boost::asio::write(*dst->socket, boost::asio::buffer(payload, sizeof(PacketHeader) + sizeof(P2PAddressInfo)));
+
+                Log(">>> P2P 地址已下发");
+            }
+            else {
+                Log("错误: UDP 未就绪");
+            }
+        }
+        else {
+            Log("错误: 目标 ID 不在线");
+        }
+    }
+
+    void DoReceiveUdp() {
+        udp_socket.async_receive_from(boost::asio::buffer(udp_buf), remote_udp_ep,
+            [this](boost::system::error_code ec, size_t len) {
+                if (!ec && len >= sizeof(PacketHeader)) {
+                    PacketHeader* h = (PacketHeader*)udp_buf;
+                    if (h->type == PKT_UDP_REGISTER) {
+                        if (g_Clients.count(h->fromId)) {
+                            auto client = g_Clients[h->fromId];
+                            client->udp_ep = remote_udp_ep;
+                            client->has_udp = true;
+                            Log("UDP 注册成功 | ID: " + std::to_string(h->fromId) +
+                                " | 地址: " + remote_udp_ep.address().to_string() +
+                                ":" + std::to_string(remote_udp_ep.port()));
+                        }
+                    }
+                }
+                DoReceiveUdp();
+            });
+    }
+};
+
+int main() {
+    srand((unsigned)time(0));
+
+    try {
+        Server s;
+        s.Run();
+    }
+    catch (std::exception& e) {
+        std::cerr << "Exception: " << e.what() << std::endl;
+    }
+    return 0;
+}
